@@ -23,46 +23,6 @@ if (!in_array($activeTab, ['pending', 'approved', 'table', 'history'])) {
 $isAutoReview = (getSetting('renewal_auto_review', '1') === '1');
 $adminMobile  = getSetting('renewal_admin_mobile', '201028855779');
 
-// تصحيح مراحل العملاء لتتطابق مع موعد محطتهم القادمة بدقة
-try {
-    // العملاء الذين متبقي لهم أقل من 58 يوماً: محطتهم القادمة هي 45 يوماً (وليس 60 يوماً متأخرة)
-    $db->exec("
-        UPDATE renewal_notifications
-        SET stage = 45
-        WHERE status IN ('pending_review', 'approved')
-          AND stage = 60
-          AND DATEDIFF(cycle_end_date, CURDATE()) < 58
-    ");
-    // العملاء الذين متبقي لهم أقل من 43 يوماً: محطتهم القادمة هي 30 يوماً
-    $db->exec("
-        UPDATE renewal_notifications
-        SET stage = 30
-        WHERE status IN ('pending_review', 'approved')
-          AND stage = 45
-          AND DATEDIFF(cycle_end_date, CURDATE()) < 43
-    ");
-
-    // تحديث الرسائل الحالية لتتضمن عبارة (متبقي X يوماً) بوضوح
-    $rowsNeedDays = $db->query("
-        SELECT id, message, stage, cycle_end_date 
-        FROM renewal_notifications 
-        WHERE status IN ('pending_review', 'approved') 
-          AND message NOT LIKE '%(متبقي%'
-    ")->fetchAll(PDO::FETCH_ASSOC);
-
-    foreach ($rowsNeedDays as $rU) {
-        $stg = (int)$rU['stage'];
-        $daysPhrase = " (متبقي {$stg} يوماً)";
-        if ($stg === 7) $daysPhrase = " (متبقي 7 أيام فقط ⚠️)";
-        
-        $pattern = '/((?:والمقرر\s*)?بتاريخ\s*\*?[0-9]{1,4}[\/\-][0-9]{1,2}[\/\-][0-9]{1,4}\*?)(:?)/u';
-        $updatedMsg = preg_replace($pattern, '$1' . $daysPhrase . ':', $rU['message']);
-        if ($updatedMsg && $updatedMsg !== $rU['message']) {
-            $db->prepare("UPDATE renewal_notifications SET message = ? WHERE id = ?")->execute([$updatedMsg, $rU['id']]);
-        }
-    }
-} catch (\Throwable $e) {}
-
 // ─────────────────────────────────────────────────────────────────
 // معالجة طلبات الـ POST (الاعتماد، الإرسال الفوري، الجدولة، الفحص)
 // ─────────────────────────────────────────────────────────────────
@@ -77,6 +37,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $returnTab = clean($_POST['return_tab'] ?? $_GET['tab'] ?? 'pending');
     if (!in_array($returnTab, ['pending', 'approved', 'table', 'history'], true)) {
         $returnTab = 'pending';
+    }
+    $returnQuery = "tab={$returnTab}";
+    if ($returnTab === 'pending') {
+        $retStage = clean($_POST['return_stage'] ?? $_GET['stage'] ?? '');
+        $retStatus = clean($_POST['return_status_filter'] ?? $_GET['status_filter'] ?? '');
+        if ($retStage !== '') $returnQuery .= "&stage=" . urlencode($retStage);
+        if ($retStatus !== '') $returnQuery .= "&status_filter=" . urlencode($retStatus);
     }
 
     // 1. تشغيل الفحص اليدوي فوراً
@@ -124,7 +91,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 setFlash('error', "فشل إرسال الإشعار للعميل ({$item['client_name']}): " . e($res['response']));
             }
         }
-        header("Location: renewals_hub.php?tab={$returnTab}");
+        header("Location: renewals_hub.php?{$returnQuery}");
         exit;
     }
 
@@ -135,7 +102,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stmt = $db->prepare("UPDATE renewal_notifications SET message = COALESCE(NULLIF(?, ''), message), status = 'approved', reviewed_at = NOW(), reviewed_by = ? WHERE id = ?");
         $stmt->execute([$customMessage, currentUserId(), $notifId]);
         setFlash('success', 'تم اعتماد الرسالة، وسيتم إرسالها تلقائياً في موعد الإرسال الصباحي.');
-        header("Location: renewals_hub.php?tab={$returnTab}");
+        header("Location: renewals_hub.php?{$returnQuery}");
         exit;
     }
 
@@ -145,17 +112,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stmt = $db->prepare("UPDATE renewal_notifications SET status = 'skipped', reviewed_at = NOW(), reviewed_by = ? WHERE id = ?");
         $stmt->execute([currentUserId(), $notifId]);
         setFlash('info', 'تم تخطي هذا الإشعار.');
-        header("Location: renewals_hub.php?tab={$returnTab}");
+        header("Location: renewals_hub.php?{$returnQuery}");
         exit;
     }
 
-    // إعادة الإشعار من المعتمد إلى بانتظار المراجعة
+    // إعادة الإشعار من المعتمد أو الفاشل إلى بانتظار المراجعة مع تحديث عدد الأيام المتبقية لتاريخ اليوم الفعلي
     if ($action === 'revert_to_pending') {
         $notifId = (int)($_POST['notification_id'] ?? 0);
-        $stmt = $db->prepare("UPDATE renewal_notifications SET status = 'pending_review', reviewed_at = NULL, reviewed_by = NULL WHERE id = ?");
-        $stmt->execute([$notifId]);
-        setFlash('info', 'تمت إعادة الإشعار إلى قائمة بانتظار المراجعة بنجاح.');
-        header("Location: renewals_hub.php?tab={$returnTab}");
+        $stmtInfo = $db->prepare("
+            SELECT rn.id, rn.message, rn.cycle_end_date, c.name as client_name,
+                   DATEDIFF(rn.cycle_end_date, CURDATE()) as actual_days_left
+            FROM renewal_notifications rn
+            JOIN clients c ON c.id = rn.client_id
+            WHERE rn.id = ?
+        ");
+        $stmtInfo->execute([$notifId]);
+        $notifRow = $stmtInfo->fetch(PDO::FETCH_ASSOC);
+
+        if ($notifRow) {
+            $actualDaysLeft = (int)$notifRow['actual_days_left'];
+            $updatedMessage = updateRenewalMessageDaysPhrase($notifRow['message'], $actualDaysLeft);
+            $stmtUpd = $db->prepare("
+                UPDATE renewal_notifications
+                SET message = ?, status = 'pending_review', reviewed_at = NULL, reviewed_by = NULL, sent_at = NULL, response = NULL
+                WHERE id = ?
+            ");
+            $stmtUpd->execute([$updatedMessage, $notifId]);
+            setFlash('success', "تمت إعادة إشعار ({$notifRow['client_name']}) إلى بانتظار المراجعة، وتم تحديث نص الرسالة بعدد الأيام المتبقية الفعلي اليوم (" . trim(formatRenewalDaysPhrase($actualDaysLeft)) . ").");
+        } else {
+            setFlash('error', 'لم يتم العثور على الإشعار المطلوب.');
+        }
+        header('Location: renewals_hub.php?tab=pending&stage=all&status_filter=pending');
         exit;
     }
 
@@ -251,7 +238,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             SELECT rn.*, c.mobile, c.name as client_name
             FROM renewal_notifications rn
             JOIN clients c ON c.id = rn.client_id
-            WHERE rn.status = 'approved' AND c.status = 1 AND c.status = 1
+            WHERE rn.status = 'approved'
+              AND c.status = 1
+              AND EXISTS (
+                  SELECT 1 FROM client_subscriptions cs
+                  WHERE cs.client_id = rn.client_id
+                    AND cs.status = 'active'
+                    AND cs.end_date = rn.cycle_end_date
+              )
         ";
         if (!$sendAllForced) {
             $sql .= " AND CURDATE() >= DATE_SUB(rn.cycle_end_date, INTERVAL rn.stage DAY)";
@@ -311,12 +305,14 @@ $pendingCount = 0;
 $approvedCount = 0;
 $sentTodayCount = 0;
 $urgent7DaysCount = 0;
+$failedCount = 0;
 
 try {
     $pendingCount = (int)$db->query("SELECT COUNT(*) FROM renewal_notifications rn JOIN clients c ON c.id = rn.client_id WHERE rn.status = 'pending_review' AND c.status = 1")->fetchColumn();
     $approvedCount = (int)$db->query("SELECT COUNT(*) FROM renewal_notifications rn JOIN clients c ON c.id = rn.client_id WHERE rn.status = 'approved' AND c.status = 1")->fetchColumn();
     $sentTodayCount = (int)$db->query("SELECT COUNT(*) FROM renewal_notifications rn JOIN clients c ON c.id = rn.client_id WHERE rn.status = 'sent' AND c.status = 1 AND DATE(rn.sent_at) = CURDATE()")->fetchColumn();
     $urgent7DaysCount = (int)$db->query("SELECT COUNT(DISTINCT cs.client_id) FROM client_subscriptions cs JOIN clients c ON c.id = cs.client_id WHERE cs.status = 'active' AND c.status = 1 AND cs.end_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 7 DAY)")->fetchColumn();
+    $failedCount = (int)$db->query("SELECT COUNT(*) FROM renewal_notifications rn JOIN clients c ON c.id = rn.client_id WHERE rn.status = 'failed' AND c.status = 1")->fetchColumn();
 } catch (\Throwable $e) {}
 
 // ─────────────────────────────────────────────────────────────────
@@ -326,13 +322,13 @@ try {
 // 1. بيانات تبويب: بانتظار المراجعة ودليل المراحل الدائم (pending)
 $pendingItems = [];
 $directoryClients = [];
-$stageCounts = [60 => 0, 45 => 0, 30 => 0, 15 => 0, 7 => 0];
+$stageCounts = [30 => 0, 15 => 0, 7 => 0];
 $totalDirectoryCount = 0;
 $sentCountInDirectory = 0;
 
 if ($activeTab === 'pending') {
-    // المرحلة الافتراضية هي 60 يوم إلا إذا حدد المستخدم مرحلة أخرى أو 'all'
-    $rawStage = $_GET['stage'] ?? '60';
+    // المرحلة الافتراضية هي 30 يوم إلا إذا حدد المستخدم مرحلة أخرى أو 'all'
+    $rawStage = $_GET['stage'] ?? '30';
     $stageFilter = ($rawStage === 'all') ? null : (int)$rawStage;
 
     // الحالة الافتراضية هي 'pending' (بانتظار المراجعة والاعتماد فقط) حتى لا يختلط المعتمد/المرسل مع المطلوب اعتماده
@@ -343,8 +339,12 @@ if ($activeTab === 'pending') {
         $wherePending = "rn.status = 'pending_review' AND c.status = 1";
         $paramsPending = [];
         if ($stageFilter !== null) {
-            $wherePending .= " AND rn.stage = ?";
-            $paramsPending[] = $stageFilter;
+            if ($stageFilter === 7) {
+                $wherePending .= " AND rn.stage BETWEEN 0 AND 7";
+            } else {
+                $wherePending .= " AND rn.stage = ?";
+                $paramsPending[] = $stageFilter;
+            }
         }
 
         $stmtPending = $db->prepare("
@@ -359,7 +359,7 @@ if ($activeTab === 'pending') {
         $stmtPending->execute($paramsPending);
         $pendingItems = $stmtPending->fetchAll(PDO::FETCH_ASSOC);
 
-        // جلب دليل مراحل جميع العملاء النشطين (خريطة المتابعة الدائمة لجميع المشتركين خلال 60 يوماً)
+        // جلب دليل مراحل جميع العملاء النشطين (خريطة المتابعة الدائمة لجميع المشتركين خلال 30 يوماً)
         $stmtAll = $db->query("
             SELECT cs.id as sub_id, cs.client_id, cs.price, cs.currency, cs.end_date, cs.plan_name,
                    c.name as client_name, c.mobile, c.company_name, c.country, c.domain as client_domain,
@@ -371,7 +371,7 @@ if ($activeTab === 'pending') {
             WHERE cs.status = 'active'
               AND c.status = 1
               AND cs.end_date IS NOT NULL
-              AND DATEDIFF(cs.end_date, CURDATE()) BETWEEN 0 AND 60
+              AND DATEDIFF(cs.end_date, CURDATE()) BETWEEN 0 AND 30
             ORDER BY cs.end_date ASC
         ");
         $allSubRows = $stmtAll->fetchAll(PDO::FETCH_ASSOC);
@@ -424,15 +424,17 @@ if ($activeTab === 'pending') {
             foreach ($groupedDir as $cId => &$item) {
                 $days = $item['min_days_left'];
                 $st = null;
-                if ($days > 45 && $days <= 60) $st = 60;
-                elseif ($days > 30 && $days <= 45) $st = 45;
-                elseif ($days > 15 && $days <= 30) $st = 30;
+                if ($days > 15 && $days <= 30) $st = 30;
                 elseif ($days > 7 && $days <= 15) $st = 15;
-                elseif ($days >= 0 && $days <= 7) $st = 7;
+                elseif ($days >= 0 && $days <= 7) $st = $days;
 
                 $item['stage'] = $st;
-                if ($st) {
-                    $stageCounts[$st]++;
+                if ($st === 30) {
+                    $stageCounts[30]++;
+                } elseif ($st === 15) {
+                    $stageCounts[15]++;
+                } elseif ($st !== null && $st >= 0 && $st <= 7) {
+                    $stageCounts[7]++;
                 }
 
                 $k = $cId . '_' . $item['min_end_date'];
@@ -445,7 +447,62 @@ if ($activeTab === 'pending') {
             unset($item);
         }
 
+        // دمج كافة الإشعارات المعلقة بانتظار المراجعة (حتى لو كانت مستعادة من مرحلة 60 يوم أو منتهية) حتى لا تضيع أبداً
+        $stmtAllPendingRows = $db->query("
+            SELECT rn.*, 
+                   c.name as client_name, c.company_name, c.mobile, c.country, c.domain as client_domain,
+                   DATEDIFF(rn.cycle_end_date, CURDATE()) as days_left
+            FROM renewal_notifications rn
+            JOIN clients c ON c.id = rn.client_id
+            WHERE rn.status = 'pending_review' AND c.status = 1
+            ORDER BY rn.cycle_end_date ASC, rn.id DESC
+        ");
+        $allPendingRows = $stmtAllPendingRows->fetchAll(PDO::FETCH_ASSOC);
+
+        foreach ($allPendingRows as $pRow) {
+            $pClientId = (int)$pRow['client_id'];
+            if (isset($groupedDir[$pClientId])) {
+                $groupedDir[$pClientId]['notif'] = $pRow;
+            } else {
+                // جلب خدمات العميل للعرض
+                $svcStmt = $db->prepare("
+                    SELECT s.name as service_name, cs.plan_name
+                    FROM client_subscriptions cs
+                    JOIN services s ON s.id = cs.service_id
+                    WHERE cs.client_id = ? AND cs.status = 'active'
+                ");
+                $svcStmt->execute([$pClientId]);
+                $svcRows = $svcStmt->fetchAll(PDO::FETCH_ASSOC);
+                $svcList = [];
+                foreach ($svcRows as $sr) {
+                    $svcList[] = $sr['service_name'] . (!empty($sr['plan_name']) ? " ({$sr['plan_name']})" : "");
+                }
+
+                $pStage = (int)$pRow['stage'];
+                $groupedDir[$pClientId] = [
+                    'client_id'     => $pClientId,
+                    'client_name'   => $pRow['client_name'],
+                    'mobile'        => $pRow['mobile'],
+                    'company_name'  => $pRow['company_name'],
+                    'country'       => $pRow['country'] ?? 'EG',
+                    'client_domain' => $pRow['client_domain'],
+                    'min_end_date'  => $pRow['cycle_end_date'],
+                    'min_days_left' => (int)$pRow['days_left'],
+                    'services'      => $svcList,
+                    'stage'         => $pStage,
+                    'notif'         => $pRow,
+                ];
+            }
+        }
+
         $totalDirectoryCount = count($groupedDir);
+
+        // دالة مطابقة المرحلة
+        $matchesStage = function(?int $itStage, ?int $filter): bool {
+            if ($filter === null) return true;
+            if ($filter === 7) return ($itStage !== null && $itStage >= 0 && $itStage <= 7);
+            return ($itStage === $filter);
+        };
 
         // إحصائيات الحالة للمرحلة المحددة حالياً (أو لكافة المراحل)
         $stageFilteredTotal = 0;
@@ -454,9 +511,7 @@ if ($activeTab === 'pending') {
         $stageFilteredApproved = 0;
 
         foreach ($groupedDir as $cId => $it) {
-            $st = $it['stage'];
-            $stMatch = ($stageFilter === null || $st === $stageFilter);
-            if ($stMatch) {
+            if ($matchesStage($it['stage'], $stageFilter)) {
                 $stageFilteredTotal++;
                 $notifSt = $it['notif']['status'] ?? 'not_due';
                 if ($notifSt === 'pending_review') $stageFilteredPending++;
@@ -466,8 +521,8 @@ if ($activeTab === 'pending') {
         }
 
         // تصفية القائمة المعروضة حسب المرحلة والحالة المختارة
-        $directoryClients = array_values(array_filter($groupedDir, function($it) use ($stageFilter, $statusFilter) {
-            if ($stageFilter !== null && $it['stage'] !== $stageFilter) {
+        $directoryClients = array_values(array_filter($groupedDir, function($it) use ($stageFilter, $statusFilter, $matchesStage) {
+            if (!$matchesStage($it['stage'], $stageFilter)) {
                 return false;
             }
             if ($statusFilter !== 'all' && $statusFilter !== '') {
@@ -495,7 +550,14 @@ if ($activeTab === 'approved') {
             FROM renewal_notifications rn
             JOIN clients c ON c.id = rn.client_id
             LEFT JOIN users u ON u.id = rn.reviewed_by
-            WHERE rn.status = 'approved' AND c.status = 1
+            WHERE rn.status = 'approved'
+              AND c.status = 1
+              AND EXISTS (
+                  SELECT 1 FROM client_subscriptions cs
+                  WHERE cs.client_id = rn.client_id
+                    AND cs.status = 'active'
+                    AND cs.end_date = rn.cycle_end_date
+              )
             ORDER BY scheduled_date ASC, rn.cycle_end_date ASC
         ");
         $approvedItems = $stmtApproved->fetchAll(PDO::FETCH_ASSOC);
@@ -834,7 +896,7 @@ table.data-table tbody tr:hover {
 .stage-45 { background: #e0e7ff; color: #3730a3; }
 .stage-30 { background: #fef3c7; color: #92400e; }
 .stage-15 { background: #ffedd5; color: #9a3412; }
-.stage-7  { background: #fee2e2; color: #991b1b; animation: pulse 2s infinite; }
+.stage-7, .stage-6, .stage-5, .stage-4, .stage-3, .stage-2, .stage-1, .stage-0  { background: #fee2e2; color: #991b1b; animation: pulse 2s infinite; }
 
 .batch-bar {
   background: var(--bg-card);
@@ -938,7 +1000,7 @@ table.data-table tbody tr:hover {
 
 <!-- شريط التبويبات الموحد -->
 <div class="hub-nav-tabs">
-  <a href="renewals_hub.php?tab=pending&stage=60&status_filter=pending" class="hub-tab-link <?= $activeTab === 'pending' ? 'active' : '' ?>">
+  <a href="renewals_hub.php?tab=pending&stage=30&status_filter=pending" class="hub-tab-link <?= $activeTab === 'pending' ? 'active' : '' ?>">
     <i class="fas fa-tasks"></i>
     <span>بانتظار المراجعة والاعتماد</span>
     <span class="hub-tab-badge" style="background: #fef3c7; color: #92400e;"><?= $pendingCount ?></span>
@@ -959,6 +1021,9 @@ table.data-table tbody tr:hover {
   <a href="renewals_hub.php?tab=history" class="hub-tab-link <?= $activeTab === 'history' ? 'active' : '' ?>">
     <i class="fas fa-history"></i>
     <span>سجل الإرسال والأرشيف</span>
+    <?php if ($failedCount > 0): ?>
+      <span class="hub-tab-badge" style="background: #fee2e2; color: #991b1b;"><?= $failedCount ?> فشل</span>
+    <?php endif; ?>
   </a>
 </div>
 
@@ -969,15 +1034,20 @@ table.data-table tbody tr:hover {
   $pendingList = array_values(array_filter($directoryClients, fn($d) => ($d['notif']['status'] ?? '') === 'pending_review'));
   $sentList    = array_values(array_filter($directoryClients, fn($d) => ($d['notif']['status'] ?? '') === 'sent'));
   $otherList   = array_values(array_filter($directoryClients, fn($d) => ($d['notif']['status'] ?? '') !== 'pending_review'));
+  $stageDisplayNames = [
+      30 => 'مرحلة 30 يوم',
+      15 => 'مرحلة 15 يوم',
+      7  => 'مرحلة 7 أيام فأقل (يومي)',
+  ];
 ?>
-  <!-- شريط فلترة المراحل (الافتراضي: مرحلة 60 يوم) -->
+  <!-- شريط فلترة المراحل (الافتراضي: مرحلة 30 يوم) -->
   <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center;">
     <span style="font-size: 13px; font-weight: 700; color: var(--text-muted); margin-left: 4px;">
       <i class="fas fa-layer-group"></i> المراحل:
     </span>
-    <?php foreach ([60, 45, 30, 15, 7] as $m): ?>
+    <?php foreach ([30, 15, 7] as $m): ?>
       <a href="renewals_hub.php?tab=pending&stage=<?= $m ?><?= $statusFilter !== '' ? '&status_filter=' . urlencode($statusFilter) : '' ?>" class="btn btn-sm <?= ($stageFilter === $m) ? 'btn-primary' : 'btn-outline' ?>">
-        مرحلة <?= $m ?> يوم (<?= $stageCounts[$m] ?? 0 ?>)
+        <?= $stageDisplayNames[$m] ?> (<?= $stageCounts[$m] ?? 0 ?>)
       </a>
     <?php endforeach; ?>
     <a href="renewals_hub.php?tab=pending&stage=all<?= $statusFilter !== '' ? '&status_filter=' . urlencode($statusFilter) : '' ?>" class="btn btn-sm <?= ($stageFilter === null) ? 'btn-primary' : 'btn-outline' ?>">
@@ -1018,17 +1088,24 @@ table.data-table tbody tr:hover {
     <?php if (empty($pendingList)): ?>
       <div class="card" style="text-align: center; padding: 48px 24px;">
         <i class="fas fa-check-circle" style="font-size: 48px; color: var(--success); margin-bottom: 12px;"></i>
-        <h3 style="margin: 0 0 6px 0;">رائع! لا توجد إشعارات بانتظار المراجعة والاعتماد<?= $stageFilter !== null ? " في مرحلة {$stageFilter} يوم" : "" ?> حالياً</h3>
+        <h3 style="margin: 0 0 6px 0;">رائع! لا توجد إشعارات بانتظار المراجعة والاعتماد<?= $stageFilter !== null ? " في " . ($stageDisplayNames[$stageFilter] ?? "مرحلة {$stageFilter} يوم") : "" ?> حالياً</h3>
         <p style="color: var(--text-muted); margin: 0 0 16px 0;">جميع اشتراكات هذه المرحلة تمت مراجعتها وإرسالها، أو لا توجد اشتراكات مستحقة حالياً.</p>
-        <?php if ($stageFilteredSent > 0): ?>
-          <a href="renewals_hub.php?tab=pending<?= $stageFilter !== null ? '&stage=' . $stageFilter : '&stage=all' ?>&status_filter=sent" class="btn btn-sm btn-outline" style="color: #10b981; border-color: #10b981; font-weight: 600;">
-            <i class="fas fa-table"></i> استعراض جدول العملاء الذين تم إرسال رسائلهم (<?= $stageFilteredSent ?> عميل)
-          </a>
-        <?php endif; ?>
+        <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;">
+          <?php if ($pendingCount > 0 && $stageFilter !== null): ?>
+            <a href="renewals_hub.php?tab=pending&stage=all&status_filter=pending" class="btn btn-sm btn-warning" style="background: #f59e0b; color: #fff; border-color: #f59e0b; font-weight: 700;">
+              <i class="fas fa-clock"></i> يوجد (<?= $pendingCount ?>) إشعار بانتظار المراجعة في مراحل أخرى — عرض الكل
+            </a>
+          <?php endif; ?>
+          <?php if ($stageFilteredSent > 0): ?>
+            <a href="renewals_hub.php?tab=pending<?= $stageFilter !== null ? '&stage=' . $stageFilter : '&stage=all' ?>&status_filter=sent" class="btn btn-sm btn-outline" style="color: #10b981; border-color: #10b981; font-weight: 600;">
+              <i class="fas fa-table"></i> استعراض جدول العملاء الذين تم إرسال رسائلهم (<?= $stageFilteredSent ?> عميل)
+            </a>
+          <?php endif; ?>
+        </div>
       </div>
     <?php else: ?>
       <!-- بطاقات المراجعة والاعتماد الفوري -->
-      <form id="bulkForm" method="POST" action="renewals_hub.php?tab=pending">
+      <form id="bulkForm" method="POST" action="renewals_hub.php?tab=pending&stage=<?= $stageFilter !== null ? $stageFilter : 'all' ?>&status_filter=<?= urlencode($statusFilter) ?>">
         <?= csrfField() ?>
         <div class="batch-bar" style="margin-bottom: 16px;">
           <div style="display: flex; align-items: center; gap: 10px;">
@@ -1052,7 +1129,7 @@ table.data-table tbody tr:hover {
         <div class="review-cards-grid">
           <?php foreach ($pendingList as $item): 
             $notif = $item['notif'];
-            $stage = $item['stage'] ?? 60;
+            $stage = (int)($item['stage'] ?? 30);
             $stageClass = 'stage-' . $stage;
           ?>
             <div class="review-card" style="border-top: 3px solid #f59e0b;">
@@ -1069,13 +1146,13 @@ table.data-table tbody tr:hover {
                     <?php endif; ?>
                   </div>
                 </div>
-                <span class="stage-pill <?= $stageClass ?>">مرحلة <?= $stage ?> يوم</span>
+                <span class="stage-pill <?= $stageClass ?>"><?= e(formatRenewalStageLabel($stage)) ?></span>
               </div>
 
               <div class="review-card-body">
                 <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px;">
                   <span>📱 <?= e($item['mobile']) ?></span>
-                  <span>📅 ينتهي: <strong><?= e($item['min_end_date']) ?></strong> (متبقي <?= $item['min_days_left'] ?> يوم)</span>
+                  <span>📅 ينتهي: <strong><?= e($item['min_end_date']) ?></strong> (<?= $item['min_days_left'] < 0 ? 'منتهي منذ ' . abs($item['min_days_left']) . ' يوم' : ($item['min_days_left'] === 0 ? 'ينتهي اليوم' : 'متبقي ' . $item['min_days_left'] . ' يوم') ?>)</span>
                 </div>
 
                 <?php if (!empty($item['services'])): ?>
@@ -1134,7 +1211,7 @@ table.data-table tbody tr:hover {
             <tbody>
               <?php foreach ($sentList as $idx => $item): 
                 $notif = $item['notif'];
-                $stage = $item['stage'] ?? 60;
+                $stage = (int)($item['stage'] ?? 30);
                 $stageClass = 'stage-' . $stage;
               ?>
                 <tr>
@@ -1160,7 +1237,7 @@ table.data-table tbody tr:hover {
                     </div>
                   </td>
                   <td>
-                    <span class="stage-pill <?= $stageClass ?>" style="font-size: 11px;">مرحلة <?= $stage ?> يوم</span>
+                    <span class="stage-pill <?= $stageClass ?>" style="font-size: 11px;"><?= e(formatRenewalStageLabel($stage)) ?></span>
                     <div style="font-size: 12px; margin-top: 4px;"><strong><?= e($item['min_end_date']) ?></strong></div>
                     <div style="font-size: 11px; color: <?= $item['min_days_left'] <= 7 ? 'var(--danger)' : 'var(--text-muted)' ?>;">
                       متبقي <?= $item['min_days_left'] ?> يوم
@@ -1203,7 +1280,7 @@ table.data-table tbody tr:hover {
         <h4 style="margin: 0 0 10px 0; color: #b45309; display: flex; align-items: center; gap: 6px;">
           <i class="fas fa-clock"></i> إشعارات مستحقة بانتظار المراجعة والاعتماد (<?= count($pendingList) ?>)
         </h4>
-        <form id="bulkForm" method="POST" action="renewals_hub.php?tab=pending">
+        <form id="bulkForm" method="POST" action="renewals_hub.php?tab=pending&stage=<?= $stageFilter !== null ? $stageFilter : 'all' ?>&status_filter=<?= urlencode($statusFilter) ?>">
           <?= csrfField() ?>
           <div class="batch-bar" style="margin-bottom: 14px;">
             <div style="display: flex; align-items: center; gap: 10px;">
@@ -1225,7 +1302,7 @@ table.data-table tbody tr:hover {
           <div class="review-cards-grid">
             <?php foreach ($pendingList as $item): 
               $notif = $item['notif'];
-              $stage = $item['stage'] ?? 60;
+              $stage = (int)($item['stage'] ?? 30);
               $stageClass = 'stage-' . $stage;
             ?>
               <div class="review-card" style="border-top: 3px solid #f59e0b;">
@@ -1239,7 +1316,7 @@ table.data-table tbody tr:hover {
                       </div>
                     </div>
                   </div>
-                  <span class="stage-pill <?= $stageClass ?>">مرحلة <?= $stage ?> يوم</span>
+                  <span class="stage-pill <?= $stageClass ?>"><?= e(formatRenewalStageLabel($stage)) ?></span>
                 </div>
                 <div class="review-card-body">
                   <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
@@ -1288,7 +1365,7 @@ table.data-table tbody tr:hover {
               <?php foreach ($otherList as $idx => $item): 
                 $notif = $item['notif'];
                 $notifStatus = $notif['status'] ?? 'not_due';
-                $stage = $item['stage'] ?? 60;
+                $stage = (int)($item['stage'] ?? 30);
                 $stageClass = 'stage-' . $stage;
               ?>
                 <tr>
@@ -1314,7 +1391,7 @@ table.data-table tbody tr:hover {
                     </div>
                   </td>
                   <td>
-                    <span class="stage-pill <?= $stageClass ?>" style="font-size: 11px;">مرحلة <?= $stage ?> يوم</span>
+                    <span class="stage-pill <?= $stageClass ?>" style="font-size: 11px;"><?= e(formatRenewalStageLabel($stage)) ?></span>
                     <div style="font-size: 12px; margin-top: 4px;"><strong><?= e($item['min_end_date']) ?></strong></div>
                     <div style="font-size: 11px; color: <?= $item['min_days_left'] <= 7 ? 'var(--danger)' : 'var(--text-muted)' ?>;">
                       متبقي <?= $item['min_days_left'] ?> يوم
@@ -1357,6 +1434,8 @@ table.data-table tbody tr:hover {
                         <?= csrfField() ?>
                         <input type="hidden" name="action" value="send_single">
                         <input type="hidden" name="return_tab" value="pending">
+                        <input type="hidden" name="return_stage" value="<?= $stageFilter !== null ? $stageFilter : 'all' ?>">
+                        <input type="hidden" name="return_status_filter" value="<?= e($statusFilter) ?>">
                         <input type="hidden" name="notification_id" value="<?= $notif['id'] ?>">
                         <button type="submit" class="btn btn-sm btn-success" onclick="return confirm('إرسال الآن مباشرة عبر الواتساب؟')" title="إرسال فوري الآن">
                           <i class="fab fa-whatsapp"></i> إرسال
@@ -1396,7 +1475,7 @@ table.data-table tbody tr:hover {
         <?php endif; ?>
       </h3>
       <p style="margin: 4px 0 0 0; font-size: 12.5px; color: var(--text-muted);">
-        الكرون جوب الصباحي يرسل <strong>فقط من حان موعد مرحلته اليوم</strong>. بينما يُحجز باقي العملاء لإرسالهم بدقة عند وصولهم لـ (45، 30، 15، 7 أيام) دون إزعاجهم مبكراً.
+        الكرون جوب الصباحي يرسل <strong>فقط من حان موعد مرحلته اليوم</strong>. يتم الاعتماد مرة واحدة عند 30 يوماً، ثم يُرسل تلقائياً عند (15 يوماً، ويومياً من 7 أيام وحتى يوم الانتهاء نفسه).
       </p>
     </div>
 
@@ -1451,7 +1530,7 @@ table.data-table tbody tr:hover {
                 </td>
                 <td><span dir="ltr"><?= e($app['mobile']) ?></span></td>
                 <td>
-                  <span class="stage-pill stage-<?= $app['stage'] ?>">مرحلة <?= $app['stage'] ?> يوم</span>
+                  <span class="stage-pill stage-<?= $app['stage'] ?>"><?= e(formatRenewalStageLabel((int)$app['stage'])) ?></span>
                   <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">متبقي <?= $app['days_left'] ?> يوم</div>
                 </td>
                 <td><?= e($app['cycle_end_date']) ?></td>
@@ -1623,7 +1702,7 @@ table.data-table tbody tr:hover {
                   <?php if ($tStatus === 'sent'): ?>
                     <div style="display: flex; flex-direction: column; gap: 4px; align-items: flex-start;">
                       <span class="badge badge-success" style="font-size: 11px; padding: 4px 8px; display: inline-flex; align-items: center; gap: 4px;">
-                        <i class="fas fa-check-circle"></i> تم الإرسال (مرحلة <?= $tNotif['stage'] ?? '—' ?> يوم)
+                        <i class="fas fa-check-circle"></i> تم الإرسال (<?= e(formatRenewalStageLabel((int)($tNotif['stage'] ?? 0))) ?>)
                       </span>
                       <?php if (!empty($tNotif['message'])): ?>
                         <button type="button" class="btn btn-sm btn-outline" style="padding: 2px 6px; font-size: 10.5px; border-color: #86efac; color: #166534;" data-msg="<?= htmlspecialchars($tNotif['message'], ENT_QUOTES, 'UTF-8') ?>" onclick="openHubMessageModal(this.getAttribute('data-msg'))">
@@ -1700,20 +1779,34 @@ table.data-table tbody tr:hover {
                   <?php endif; ?>
                 </td>
                 <td><span dir="ltr"><?= e($h['mobile']) ?></span></td>
-                <td><span class="stage-pill stage-<?= $h['stage'] ?>">مرحلة <?= $h['stage'] ?> يوم</span></td>
+                <td><span class="stage-pill stage-<?= $h['stage'] ?>"><?= e(formatRenewalStageLabel((int)$h['stage'])) ?></span></td>
                 <td>
                   <?php if ($h['status'] === 'sent'): ?>
                     <span class="badge badge-success"><i class="fas fa-check"></i> تم الإرسال</span>
                   <?php elseif ($h['status'] === 'failed'): ?>
                     <span class="badge badge-danger"><i class="fas fa-times"></i> فشل</span>
+                    <?php if (!empty($h['response']) && strpos($h['response'], 'SESSION_NOT_CONNECTED') !== false): ?>
+                      <div style="font-size: 10.5px; color: #b91c1c; margin-top: 3px;">جلسة الواتساب غير متصلة</div>
+                    <?php endif; ?>
                   <?php else: ?>
                     <span class="badge badge-secondary">تم التخطي</span>
                   <?php endif; ?>
                 </td>
-                <td>
+                <td style="white-space: nowrap;">
                   <button type="button" class="btn btn-sm btn-outline" data-msg="<?= htmlspecialchars($h['message'], ENT_QUOTES, 'UTF-8') ?>" onclick="openHubMessageModal(this.getAttribute('data-msg'))">
                     <i class="fas fa-eye"></i> عرض الرسالة
                   </button>
+                  <?php if ($h['status'] === 'failed'): ?>
+                    <form method="POST" style="margin: 0; display: inline;" onsubmit="return confirm('إعادة هذا الإشعار إلى تبويب المراجعة مع تحديث عدد الأيام المتبقية لتاريخ اليوم؟')">
+                      <?= csrfField() ?>
+                      <input type="hidden" name="action" value="revert_to_pending">
+                      <input type="hidden" name="return_tab" value="pending">
+                      <input type="hidden" name="notification_id" value="<?= $h['id'] ?>">
+                      <button type="submit" class="btn btn-sm btn-warning" style="background: #f59e0b; color: #fff; border-color: #f59e0b;">
+                        <i class="fas fa-undo"></i> إعادة للمراجعة
+                      </button>
+                    </form>
+                  <?php endif; ?>
                 </td>
               </tr>
             <?php endforeach; ?>
@@ -1837,7 +1930,27 @@ function updateReviewSelectionCount() {
   if (btnSend) btnSend.disabled = (checked === 0);
 }
 
-// إجراءات الكارت الفردية
+// إجراءات الكارت الفردية مع الحفاظ على المرحلة والفلاتر الحالية
+const CURRENT_HUB_STAGE = <?= json_encode($_GET['stage'] ?? ($activeTab === 'pending' ? '30' : '')) ?>;
+const CURRENT_HUB_STATUS_FILTER = <?= json_encode($_GET['status_filter'] ?? ($activeTab === 'pending' ? 'pending' : '')) ?>;
+
+function appendHubReturnFilters(form) {
+  if (CURRENT_HUB_STAGE !== '') {
+    const sInput = document.createElement('input');
+    sInput.type = 'hidden';
+    sInput.name = 'return_stage';
+    sInput.value = CURRENT_HUB_STAGE;
+    form.appendChild(sInput);
+  }
+  if (CURRENT_HUB_STATUS_FILTER !== '') {
+    const fInput = document.createElement('input');
+    fInput.type = 'hidden';
+    fInput.name = 'return_status_filter';
+    fInput.value = CURRENT_HUB_STATUS_FILTER;
+    form.appendChild(fInput);
+  }
+}
+
 function sendSingleFromCard(notifId, btn) {
   if (!confirm('هل أنت متأكد من إرسال رسالة التجديد لهذا العميل الآن مباشرة عبر الواتساب؟')) return;
   const form = document.createElement('form');
@@ -1858,6 +1971,8 @@ function sendSingleFromCard(notifId, btn) {
   idInput.name = 'notification_id';
   idInput.value = notifId;
   form.appendChild(idInput);
+
+  appendHubReturnFilters(form);
 
   // إرسال النص المعدل إن وجد
   const textarea = document.querySelector(`textarea[name="message_${notifId}"]`);
@@ -1893,6 +2008,8 @@ function approveSingleFromCard(notifId, btn) {
   idInput.value = notifId;
   form.appendChild(idInput);
 
+  appendHubReturnFilters(form);
+
   const textarea = document.querySelector(`textarea[name="message_${notifId}"]`);
   if (textarea) {
     const msgInput = document.createElement('input');
@@ -1926,6 +2043,8 @@ function skipSingleFromCard(notifId) {
   idInput.name = 'notification_id';
   idInput.value = notifId;
   form.appendChild(idInput);
+
+  appendHubReturnFilters(form);
 
   document.body.appendChild(form);
   form.submit();

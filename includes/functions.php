@@ -728,6 +728,75 @@ function getDefaultHomePage($depth = 0) {
 }
 
 /**
+ * صياغة عبارة الأيام المتبقية أو المنتهية لإشعارات التجديد
+ */
+function formatRenewalDaysPhrase(int $daysCount): string {
+    if ($daysCount > 10) {
+        return " (متبقي {$daysCount} يوماً)";
+    }
+    if ($daysCount >= 8 && $daysCount <= 10) {
+        return " (متبقي {$daysCount} أيام)";
+    }
+    if ($daysCount >= 3 && $daysCount <= 7) {
+        return " (متبقي {$daysCount} أيام فقط ⚠️)";
+    }
+    if ($daysCount === 2) {
+        return " (متبقي يومان فقط ⚠️)";
+    }
+    if ($daysCount === 1) {
+        return " (متبقي يوم واحد فقط - ينتهي غداً ⚠️)";
+    }
+    if ($daysCount === 0) {
+        return " (ينتهي اليوم ⚠️)";
+    }
+
+    $abs = abs($daysCount);
+    if ($abs === 1) {
+        $unit = 'يوم';
+    } elseif ($abs === 2) {
+        $unit = 'يومين';
+    } elseif ($abs <= 10) {
+        $unit = 'أيام';
+    } else {
+        $unit = 'يوماً';
+    }
+    return " (منتهي منذ {$abs} {$unit} ⚠️)";
+}
+
+/**
+ * تحديث عبارة الأيام المتبقية داخل نص رسالة تجديد معتمدة مع الحفاظ على كافة التفاصيل والأسعار المعدلة
+ */
+function updateRenewalMessageDaysPhrase(string $message, int $daysCount): string {
+    $newPhrase = formatRenewalDaysPhrase($daysCount);
+    $updated = preg_replace('/\s*\((?:متبقي|ينتهي|منتهي)[^)]*\)/u', $newPhrase, $message, 1, $count);
+    if ($count > 0 && $updated !== null) {
+        return $updated;
+    }
+
+    $fallback = preg_replace('/((?:والمقرر\s*)?بتاريخ\s*\*?[0-9]{1,4}[\/\-][0-9]{1,2}[\/\-][0-9]{1,4}\*?)/u', '$1' . $newPhrase, $message, 1);
+    return $fallback ?? $message;
+}
+
+/**
+ * تسمية مرحلة إشعار التجديد للعرض في واجهة مركز التجديدات والتنبيهات
+ */
+function formatRenewalStageLabel(int $stage): string {
+    if ($stage === 0) {
+        return 'يوم الانتهاء (0 يوم)';
+    }
+    if ($stage === 1) {
+        return 'متبقي يوم واحد (يومي)';
+    }
+    if ($stage === 2) {
+        return 'متبقي يومان (يومي)';
+    }
+    if ($stage >= 3 && $stage <= 7) {
+        return "مرحلة {$stage} أيام (يومي)";
+    }
+    return "مرحلة {$stage} يوم";
+}
+
+/**
  * توليد نص رسالة تجديد الواتساب المخصصة والذكية للعميل
  * - تمييز العملة تلقائياً (جنيه مصري / ريال سعودي)
  * - صياغة راقية موحدة للباقات (باقة 5 جيجا، باقة 10 جيجا...)
@@ -931,32 +1000,7 @@ function buildRenewalWhatsappMessage(array $client, array $subscriptions, ?strin
         } catch (\Throwable $e) {}
     }
 
-    $daysPhrase = '';
-    if ($daysCount !== null) {
-        if ($daysCount == 60) {
-            $daysPhrase = " (متبقي 60 يوماً)";
-        } elseif ($daysCount == 45) {
-            $daysPhrase = " (متبقي 45 يوماً)";
-        } elseif ($daysCount == 30) {
-            $daysPhrase = " (متبقي 30 يوماً)";
-        } elseif ($daysCount == 15) {
-            $daysPhrase = " (متبقي 15 يوماً)";
-        } elseif ($daysCount == 7) {
-            $daysPhrase = " (متبقي 7 أيام فقط ⚠️)";
-        } elseif ($daysCount > 10) {
-            $daysPhrase = " (متبقي {$daysCount} يوماً)";
-        } elseif ($daysCount > 2 && $daysCount <= 10) {
-            $daysPhrase = " (متبقي {$daysCount} أيام)";
-        } elseif ($daysCount == 2) {
-            $daysPhrase = " (متبقي يومان فقط)";
-        } elseif ($daysCount == 1) {
-            $daysPhrase = " (متبقي يوم واحد - ينتهي غداً)";
-        } elseif ($daysCount == 0) {
-            $daysPhrase = " (ينتهي اليوم)";
-        } elseif ($daysCount < 0) {
-            $daysPhrase = " (منتهي منذ " . abs($daysCount) . " يوم)";
-        }
-    }
+    $daysPhrase = ($daysCount !== null) ? formatRenewalDaysPhrase((int)$daysCount) : '';
 
     $message = "*السلام عليكم ورحمة الله وبركاته* 🌷\n"
              . "عميلنا العزيز، يسعدنا خدمتكم دائمًا 💚\n\n"

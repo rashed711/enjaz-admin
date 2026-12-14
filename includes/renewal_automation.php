@@ -151,9 +151,10 @@ function getExpiringTomorrowClients(): array {
 }
 
 /**
- * جلب وتحديد العملاء المؤهلين لإرسال إشعارات التجديد (مراحل: 60، 45، 30، 15، 7)
- * مع تطبيق قاعدة الاستثناء الذكية:
- * إذا تم اعتماد إشعار الـ 60 يوم لنفس دورة الاشتراك، يتم تخطي (45، 30، 15) تماماً ولا يظهر العميل إلا عند الـ 7 أيام
+ * جلب وتحديد العملاء المؤهلين لإرسال إشعارات التجديد (مراحل: 30، 15، ويومياً من 7 إلى 0)
+ * عند 30 يوماً: يتطلب مراجعة واعتماد مرة واحدة من الإدمن.
+ * إذا تم اعتماد أو إرسال مرحلة سابقة لنفس دورة الاشتراك، تُعتمد المراحل اللاحقة (15، 7..0) تلقائياً
+ * مع استخدام نفس نص الرسالة المعتمدة وتحديث عدد الأيام المتبقية فقط.
  *
  * @param int $daysAhead عدد الأيام للأمام (1 تعني فحص المستحقين للإرسال غداً، 0 تعني فحص اليوم)
  */
@@ -161,7 +162,7 @@ function getRenewalCandidates(int $daysAhead = 1): array {
     $db = getDB();
     $companyName = getSetting('company_name', APP_NAME);
 
-    // جلب جميع الاشتراكات النشطة التي تنتهي خلال 65 يوماً من التاريخ المستهدف
+    // جلب جميع الاشتراكات النشطة التي تنتهي خلال 30 يوماً من التاريخ المستهدف
     $daysAheadInt = (int)$daysAhead;
     $stmt = $db->prepare("
         SELECT c.id as client_id, c.name as client_name, c.mobile, c.company_name, c.country, c.server_panel, c.domain as client_domain,
@@ -174,7 +175,7 @@ function getRenewalCandidates(int $daysAhead = 1): array {
         WHERE cs.status = 'active'
           AND c.status = 1
           AND cs.end_date IS NOT NULL
-          AND DATEDIFF(cs.end_date, DATE_ADD(CURDATE(), INTERVAL {$daysAheadInt} DAY)) BETWEEN 0 AND 60
+          AND DATEDIFF(cs.end_date, DATE_ADD(CURDATE(), INTERVAL {$daysAheadInt} DAY)) BETWEEN 0 AND 30
           AND c.mobile IS NOT NULL AND c.mobile != ''
         ORDER BY cs.end_date ASC
     ");
@@ -217,22 +218,18 @@ function getRenewalCandidates(int $daysAhead = 1): array {
         $daysLeft = $cData['min_days_left'];
         $cycleEndDate = $cData['min_end_date'];
 
-        // تحديد المرحلة المناسبة بدقة (نطاقات زمنية متكاملة لضمان عدم سقوط أي عميل حتى لو تأخر الفحص)
+        // تحديد المرحلة المناسبة بدقة: 30، 15، ثم يومياً من 7 إلى 0
         $stage = null;
-        if ($daysLeft > 45 && $daysLeft <= 60) {
-            $stage = 60;
-        } elseif ($daysLeft > 30 && $daysLeft <= 45) {
-            $stage = 45;
-        } elseif ($daysLeft > 15 && $daysLeft <= 30) {
+        if ($daysLeft > 15 && $daysLeft <= 30) {
             $stage = 30;
         } elseif ($daysLeft > 7 && $daysLeft <= 15) {
             $stage = 15;
         } elseif ($daysLeft >= 0 && $daysLeft <= 7) {
-            $stage = 7;
+            $stage = $daysLeft;
         }
 
         if ($stage === null) {
-            continue; // العميل لم يدخل بعد في نطاق الـ 60 يوماً
+            continue; // العميل لم يدخل بعد في نطاق الـ 30 يوماً
         }
 
         // فحص هل للعميل إشعار نشط بالفعل (معتمد للجدولة أو بانتظار المراجعة) لنفس دورة الاشتراك الحالية
@@ -248,26 +245,19 @@ function getRenewalCandidates(int $daysAhead = 1): array {
             continue; // العميل مدرج بالفعل في خط التجديدات المعتمدة أو بانتظار الاعتماد
         }
 
-        // فحص قاعدة الاستثناء الذكية:
-        // هل تم اعتماد أو إرسال إشعار الـ 60 يوم لهذا العميل لنفس دورة تاريخ الانتهاء؟
-        $chk60 = $db->prepare("
-            SELECT COUNT(*) FROM renewal_notifications
+        // فحص الاعتماد المسبق لنفس دورة الاشتراك (بما في ذلك من تم اعتمادهم سابقاً في مرحلة 60 يوم أو أي مرحلة سابقة)
+        $chkPrev = $db->prepare("
+            SELECT id, stage, status, message
+            FROM renewal_notifications
             WHERE client_id = ?
               AND cycle_end_date = ?
-              AND stage = 60
               AND status IN ('approved', 'sent')
+            ORDER BY id DESC
+            LIMIT 1
         ");
-        $chk60->execute([$cId, $cycleEndDate]);
-        $has60Approved = ((int)$chk60->fetchColumn() > 0);
-
-        if ($has60Approved) {
-            // إذا كان قد اعتمد أو أرسل في الـ 60 يوم، يتم استبعاد مراحل 45 و 30 و 15 تماماً
-            if ($daysLeft > 7) {
-                continue; // تخطي حتى يصل إلى 7 أيام
-            }
-            // إذا وصل إلى 7 أيام أو أقل ولم يجدد، يستمر في مرحلة الـ 7
-            $stage = 7;
-        }
+        $chkPrev->execute([$cId, $cycleEndDate]);
+        $prevApproved = $chkPrev->fetch(PDO::FETCH_ASSOC);
+        $hasPriorApproval = !empty($prevApproved);
 
         // التحقق هل تم إنشاء إشعار لهذه المرحلة بالذات مسبقاً لنفس دورة التجديد
         $chkStage = $db->prepare("
@@ -282,8 +272,8 @@ function getRenewalCandidates(int $daysAhead = 1): array {
         $existing = $chkStage->fetch(PDO::FETCH_ASSOC);
 
         if ($existing) {
-            // إذا تم إرساله أو تخطيه بالفعل، لا نعيد إدراجه
-            if (in_array($existing['status'], ['sent', 'skipped'])) {
+            // إذا تم إرساله أو تخطيه أو فشل سابقاً، لا نعيد إدراجه ولا نكرر التنبيه اليومي
+            if (in_array($existing['status'], ['sent', 'skipped', 'failed'])) {
                 continue;
             }
             // إذا كان معتمداً أو قيد المراجعة، ندرجه كمرشح موجود مسبقاً
@@ -298,14 +288,29 @@ function getRenewalCandidates(int $daysAhead = 1): array {
                 'stage'           => $stage,
                 'status'          => $existing['status'],
                 'message'         => $existing['message'],
+                'auto_approve'    => ($existing['status'] === 'approved'),
                 'is_existing'     => true,
                 'subscriptions'   => $cData['subscriptions']
             ];
             continue;
         }
 
-        // صياغة الرسالة الذكية للعميل متضمنة المرحلة والأيام المتبقية بدقة
-        $build = buildRenewalWhatsappMessage($cData, $cData['subscriptions'], $companyName, $stage);
+        if ($hasPriorApproval) {
+            // عميل معتمد مسبقاً في نفس الدورة: استخدام نفس النص المعتمد مع تحديث عبارة الأيام المتبقية
+            $autoApprove = true;
+            $finalMessage = updateRenewalMessageDaysPhrase($prevApproved['message'], $daysLeft);
+            $candidateStatus = 'approved';
+            $dueDate = formatDate($cycleEndDate);
+            $totalFormatted = '';
+        } else {
+            // عميل جديد في هذه الدورة: صياغة رسالة جديدة وتحديد الحالة بانتظار المراجعة
+            $autoApprove = false;
+            $build = buildRenewalWhatsappMessage($cData, $cData['subscriptions'], $companyName, $daysLeft);
+            $finalMessage = $build['message'];
+            $candidateStatus = 'pending_review';
+            $dueDate = $build['due_date'];
+            $totalFormatted = $build['total_formatted'];
+        }
 
         $candidates[] = [
             'notification_id' => 0,
@@ -316,10 +321,11 @@ function getRenewalCandidates(int $daysAhead = 1): array {
             'cycle_end_date'  => $cycleEndDate,
             'days_left'       => $daysLeft,
             'stage'           => $stage,
-            'status'          => 'pending_review',
-            'message'         => $build['message'],
-            'due_date'        => $build['due_date'],
-            'total_formatted' => $build['total_formatted'],
+            'status'          => $candidateStatus,
+            'message'         => $finalMessage,
+            'due_date'        => $dueDate,
+            'total_formatted' => $totalFormatted,
+            'auto_approve'    => $autoApprove,
             'is_existing'     => false,
             'subscriptions'   => $cData['subscriptions']
         ];
@@ -334,31 +340,63 @@ function getRenewalCandidates(int $daysAhead = 1): array {
 function syncCandidatesToDatabase(array &$candidates, bool $isAutoReview): array {
     $db = getDB();
     $newCount = 0;
+    $pendingNew = 0;
+    $autoApprovedNew = 0;
 
     foreach ($candidates as &$c) {
         if (!empty($c['is_existing']) && !empty($c['notification_id'])) {
             continue;
         }
 
-        $initStatus = $isAutoReview ? 'pending_review' : 'approved';
-        $stmt = $db->prepare("
-            INSERT INTO renewal_notifications
-            (client_id, cycle_end_date, stage, status, message, created_at)
-            VALUES (?, ?, ?, ?, ?, NOW())
-        ");
-        $stmt->execute([
-            $c['client_id'],
-            $c['cycle_end_date'],
-            $c['stage'],
-            $initStatus,
-            $c['message']
-        ]);
+        if (!empty($c['auto_approve'])) {
+            $initStatus = 'approved';
+            $stmt = $db->prepare("
+                INSERT INTO renewal_notifications
+                (client_id, cycle_end_date, stage, status, message, reviewed_at, created_at)
+                VALUES (?, ?, ?, 'approved', ?, NOW(), NOW())
+            ");
+            $stmt->execute([
+                $c['client_id'],
+                $c['cycle_end_date'],
+                $c['stage'],
+                $c['message']
+            ]);
+            $autoApprovedNew++;
+        } else {
+            $initStatus = $isAutoReview ? 'pending_review' : 'approved';
+            if ($initStatus === 'approved') {
+                $stmt = $db->prepare("
+                    INSERT INTO renewal_notifications
+                    (client_id, cycle_end_date, stage, status, message, reviewed_at, created_at)
+                    VALUES (?, ?, ?, 'approved', ?, NOW(), NOW())
+                ");
+                $autoApprovedNew++;
+            } else {
+                $stmt = $db->prepare("
+                    INSERT INTO renewal_notifications
+                    (client_id, cycle_end_date, stage, status, message, reviewed_at, created_at)
+                    VALUES (?, ?, ?, 'pending_review', ?, NULL, NOW())
+                ");
+                $pendingNew++;
+            }
+            $stmt->execute([
+                $c['client_id'],
+                $c['cycle_end_date'],
+                $c['stage'],
+                $c['message']
+            ]);
+        }
+
         $c['notification_id'] = (int)$db->lastInsertId();
         $c['status'] = $initStatus;
         $newCount++;
     }
 
-    return ['new_count' => $newCount];
+    return [
+        'new_count'           => $newCount,
+        'pending_count'       => $pendingNew,
+        'auto_approved_count' => $autoApprovedNew,
+    ];
 }
 
 /**
@@ -385,25 +423,33 @@ function sendAdminDigestNotification(array $candidates, array $expiringTomorrow,
     }
 
     $lines = [];
+    $reviewCandidates = array_values(array_filter($candidates, fn($c) => empty($c['auto_approve'])));
+    $autoApprovedCandidates = array_values(array_filter($candidates, fn($c) => !empty($c['auto_approve'])));
 
     if ($isAutoReview) {
-        // وضع المراجعة مفعل: يصل ملخص بالمرشحين للمراجعة
+        // وضع المراجعة مفعل: يصل ملخص بالمرشحين الجدد للمراجعة
         $lines[] = "🔔 *إنجاز للحلول الذكية - تذكير التجديدات اليومي*";
         $lines[] = "عزيزي المدير، إليك ملخص الاشتراكات والتجديدات المستحقة:";
         $lines[] = "";
 
-        if (!empty($candidates)) {
-            $lines[] = "📋 *إشعارات مجدولة للمراجعة والإرسال غداً:* (" . count($candidates) . " عميل)";
+        if (!empty($reviewCandidates)) {
+            $lines[] = "📋 *إشعارات مجدولة للمراجعة والاعتماد:* (" . count($reviewCandidates) . " عميل)";
             $i = 1;
-            foreach ($candidates as $c) {
+            foreach ($reviewCandidates as $c) {
                 $comp = !empty($c['company_name']) ? " ({$c['company_name']})" : "";
+                $stageText = formatRenewalStageLabel((int)$c['stage']);
                 $lines[] = "{$i}. *{$c['name']}*{$comp}";
-                $lines[] = "   • المرحلة: *قبل {$c['stage']} يوم* | ينتهي: {$c['cycle_end_date']}";
+                $lines[] = "   • {$stageText} | ينتهي: {$c['cycle_end_date']}";
                 $i++;
             }
             $lines[] = "";
         } else {
-            $lines[] = "✅ لا توجد إشعارات تجديد جديدة مجدولة للغد.";
+            $lines[] = "✅ لا توجد إشعارات تجديد جديدة تتطلب المراجعة غداً.";
+            $lines[] = "";
+        }
+
+        if (!empty($autoApprovedCandidates)) {
+            $lines[] = "🤖 وتم جدولة (" . count($autoApprovedCandidates) . ") إشعار متابعة تلقائية لمراحل لاحقة لعملاء معتمدين مسبقاً.";
             $lines[] = "";
         }
 
@@ -420,10 +466,10 @@ function sendAdminDigestNotification(array $candidates, array $expiringTomorrow,
         }
 
         $lines[] = "🔗 *رابط مراجعة واعتماد الرسائل:*";
-        $lines[] = "https://admin.enjaz.cloud/reports/renewal_reviews.php";
+        $lines[] = "https://admin.enjaz.cloud/reports/renewals_hub.php";
     } else {
-        // وضع الإرسال المباشر مفعل: الإدمن يتلقى فقط تنبيهات الـ 7 أيام ومن ينتهي اشتراكه غداً
-        $stage7List = array_filter($candidates, fn($c) => (int)$c['stage'] === 7);
+        // وضع الإرسال المباشر مفعل: الإدمن يتلقى فقط تنبيهات الـ 7 أيام فأقل ومن ينتهي اشتراكه غداً
+        $stage7List = array_filter($candidates, fn($c) => (int)$c['stage'] <= 7);
 
         // إذا لم يكن هناك عملاء 7 أيام ولا من ينتهي غداً، لا داعي لإزعاج الإدمن
         if (empty($stage7List) && empty($expiringTomorrow)) {
@@ -486,6 +532,12 @@ function dispatchApprovedRenewalMessages(): array {
         WHERE rn.status = 'approved'
           AND c.status = 1
           AND CURDATE() >= DATE_SUB(rn.cycle_end_date, INTERVAL rn.stage DAY)
+          AND EXISTS (
+              SELECT 1 FROM client_subscriptions cs
+              WHERE cs.client_id = rn.client_id
+                AND cs.status = 'active'
+                AND cs.end_date = rn.cycle_end_date
+          )
         ORDER BY rn.id ASC
     ");
     $approvedList = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -601,7 +653,7 @@ function runRenewalDailyRoutine(bool $isManual = false): array {
         }
     }
 
-    // 1. جلب عملاء الغد للتذكيرات (مراحل: 60, 45, 30, 15, 7)
+    // 1. جلب عملاء الغد للتذكيرات (مراحل: 30, 15, ويومياً 7..0)
     $candidates = getRenewalCandidates(1);
 
     // 2. جلب العملاء الذين ينتهي اشتراكهم غداً (متبقي يوم واحد)
@@ -610,9 +662,10 @@ function runRenewalDailyRoutine(bool $isManual = false): array {
     // 3. مزامنة المرشحين في جدول renewal_notifications
     syncCandidatesToDatabase($candidates, $isAutoReview);
 
-    // 4. إرسال تنبيه للإدمن على الواتساب
-    $adminResult = ['success' => false, 'message' => 'لم يتم إرسال تنبيه'];
-    if (!empty($candidates) || !empty($expiringTomorrow) || $isManual) {
+    // 4. إرسال تنبيه للإدمن على الواتساب فقط إذا كان هناك عملاء جدد يتطلبون مراجعة أو ينتهي اشتراكهم غداً
+    $reviewCandidates = array_filter($candidates, fn($c) => empty($c['auto_approve']));
+    $adminResult = ['success' => false, 'message' => 'لا توجد تنبيهات تتطلب مراجعة الإدمن اليوم'];
+    if (!empty($reviewCandidates) || !empty($expiringTomorrow) || $isManual) {
         $adminResult = sendAdminDigestNotification($candidates, $expiringTomorrow, $isAutoReview);
     }
 
