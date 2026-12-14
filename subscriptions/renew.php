@@ -49,17 +49,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 // Suggested new dates
-$newStart = date('Y-m-d');
+$todayStr = date('Y-m-d');
+$oldEndDate = (!empty($sub['end_date']) && $sub['end_date'] !== '0000-00-00') ? $sub['end_date'] : null;
+$isEarlyRenewal = ($oldEndDate !== null && $oldEndDate >= $todayStr);
+
+if ($isEarlyRenewal) {
+    // الاشتراك لم ينتهِ بعد: يبدأ التجديد من اليوم التالي لانتهاء الاشتراك الحالي للحفاظ على الأيام المتبقية للعميل
+    $newStart = date('Y-m-d', strtotime('+1 day', strtotime($oldEndDate)));
+    $remainingDaysSaved = (int)(new DateTime($todayStr))->diff(new DateTime($oldEndDate))->format('%a');
+} else {
+    // الاشتراك منتهي بالفعل: يبدأ التجديد من تاريخ اليوم
+    $newStart = $todayStr;
+    $remainingDaysSaved = 0;
+}
+
 $dur = (int)($sub['duration_months'] ?? 12);
 $newEnd = $dur > 0
-    ? date('Y-m-d', strtotime("+$dur months -1 day", strtotime($newStart)))
+    ? date('Y-m-d', strtotime("+{$dur} months -1 day", strtotime($newStart)))
     : $newStart;
 
-// اقتراح سعر التجديد الجديد (1350 للدومين المصري و 86 للسعودي)
+// اقتراح سعر التجديد الجديد حسب إعدادات الدومين (جنيه مصري / ريال سعودي)
 $suggestedPrice = (float)$sub['price'];
+$isSARSub = (strtoupper(trim($sub['currency'] ?? '')) === 'SAR');
 $isDomainSub = ((int)$sub['service_id'] === 2 || mb_strpos(mb_strtolower($sub['service_name']), 'دومين') !== false);
 if ($isDomainSub) {
-    $isSARSub = (strtoupper(trim($sub['currency'] ?? '')) === 'SAR');
     $suggestedPrice = $isSARSub ? (float)getSetting('renewal_domain_price_sar', 86) : (float)getSetting('renewal_domain_price_egp', 1350);
 }
 
@@ -91,7 +104,7 @@ require_once INCLUDES_PATH . '/header.php';
         <input type="number" id="price" name="price" class="form-control" step="0.01" min="0" value="<?= $suggestedPrice ?>" required>
         <?php if ($isDomainSub && (float)$sub['price'] != $suggestedPrice): ?>
           <span style="font-size:11.5px;color:var(--text-muted);margin-top:4px;display:block;">
-            <i class="fas fa-info-circle text-primary"></i> تم اقتراح سعر تجديد الدومين الجديد (<?= formatMoney($suggestedPrice) ?>) بدلاً من السابق (<?= formatMoney($sub['price']) ?>).
+            <i class="fas fa-info-circle text-primary"></i> تم اقتراح سعر تجديد الدومين الجديد (<?= formatMoney($suggestedPrice, $isSARSub ? 'ريال' : null) ?>) بدلاً من السابق (<?= formatMoney($sub['price'], $isSARSub ? 'ريال' : null) ?>).
           </span>
         <?php endif; ?>
       </div>
@@ -115,6 +128,16 @@ require_once INCLUDES_PATH . '/header.php';
           <input type="date" id="endDate" name="end_date" class="form-control" value="<?= $newEnd ?>" required>
         </div>
       </div>
+      <?php if ($isEarlyRenewal): ?>
+        <div style="background:rgba(16,185,129,0.08);border-right:4px solid #10b981;border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:12.5px;color:#065f46;">
+          <i class="fas fa-shield-alt" style="margin-left:6px;color:#10b981;"></i>
+          <?php if ($remainingDaysSaved > 0): ?>
+            تم ضبط بداية التجديد تلقائياً من اليوم التالي لانتهاء الاشتراك الحالي (<strong><?= formatDate($newStart) ?></strong>) للحفاظ على الأيام المتبقية للعميل (<strong><?= $remainingDaysSaved ?> يوم</strong>) دون نقصان.
+          <?php else: ?>
+            تم ضبط بداية التجديد تلقائياً من اليوم التالي لانتهاء الاشتراك الحالي (<strong><?= formatDate($newStart) ?></strong>).
+          <?php endif; ?>
+        </div>
+      <?php endif; ?>
       <div class="form-group">
         <label class="form-label" for="renew_notes">ملاحظات</label>
         <textarea id="renew_notes" name="notes" class="form-control" rows="2" placeholder="ملاحظات التجديد..."></textarea>

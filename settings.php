@@ -31,7 +31,7 @@ if (isset($_GET['test_backup'])) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!verifyCsrf()) { $errors[] = 'خطأ في الأمان.'; }
     else {
-        $fields = ['company_name','company_phone','company_email','company_address','invoice_prefix','currency','renewal_warning_days','default_home_page','whatsapp_api_url','whatsapp_api_token','whatsapp_sender','payment_methods','renewal_auto_review','renewal_admin_mobile','renewal_alert_hour','renewal_send_hour','backup_email','backup_clients_enabled','backup_clients_hour'];
+        $fields = ['company_name','company_phone','company_email','company_address','invoice_prefix','currency','renewal_warning_days','default_home_page','whatsapp_api_url','whatsapp_api_token','whatsapp_sender','payment_methods','renewal_auto_review','renewal_admin_mobile','renewal_alert_hour','renewal_send_hour','renewal_domain_price_egp','renewal_domain_price_sar','backup_email','backup_clients_enabled','backup_clients_hour'];
         foreach ($fields as $f) {
             $val = clean($_POST[$f] ?? '');
             $chk = $db->prepare("SELECT COUNT(*) FROM settings WHERE `key`=?");
@@ -230,8 +230,8 @@ require_once INCLUDES_PATH . '/header.php';
       <div class="card" style="margin-bottom:20px; border-right: 4px solid #10b981;">
         <div class="card-header" style="display:flex; justify-content:space-between; align-items:center;">
           <span class="card-title"><i class="fas fa-robot" style="color:#10b981;"></i> إعدادات التنبيه التلقائي للتجديدات (واتساب)</span>
-          <a href="reports/renewal_reviews.php" class="btn btn-sm btn-outline-primary" style="font-size:12px; font-weight:700;">
-            <i class="fas fa-external-link-alt"></i> شاشة المراجعة
+          <a href="reports/renewals_hub.php" class="btn btn-sm btn-outline-primary" style="font-size:12px; font-weight:700;">
+            <i class="fas fa-external-link-alt"></i> مركز التجديدات
           </a>
         </div>
         <div class="card-body">
@@ -261,7 +261,7 @@ require_once INCLUDES_PATH . '/header.php';
                     ⚡ إرسال تلقائي مباشر للعملاء بدون مراجعة
                   </div>
                   <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">
-                    ترسل الرسائل للعملاء مباشرة في موعدها (60، 45، 30، 15، 7) وفق قاعدة تخطي التكرار، ويصلك فقط تنبيه بمرحلة الـ 7 أيام ومن يتبقى على اشتراكه يوم واحد لإيقافه.
+                    ترسل الرسائل للعملاء مباشرة في موعدها (30 يوماً، 15 يوماً، ويومياً من 7 أيام وحتى يوم الانتهاء نفسه) بدون الحاجة للمراجعة اليدوية، ويصلك فقط تنبيه بالمراحل العاجلة.
                   </div>
                 </div>
               </label>
@@ -308,9 +308,28 @@ require_once INCLUDES_PATH . '/header.php';
             </div>
           </div>
 
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label" for="renewal_domain_price_egp">
+                <i class="fas fa-globe" style="color:var(--primary); margin-left:4px;"></i>
+                سعر تجديد الدومين (جنيه مصري - EGP)
+              </label>
+              <input type="number" id="renewal_domain_price_egp" name="renewal_domain_price_egp" class="form-control" step="0.01" min="0" value="<?= e($settings['renewal_domain_price_egp'] ?? '1350') ?>" style="font-weight:700;">
+              <span class="form-hint">يُستخدم تلقائياً في رسائل التجديد وحساب التجديدات للعملاء بالجنيه المصري.</span>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="renewal_domain_price_sar">
+                <i class="fas fa-globe" style="color:#10b981; margin-left:4px;"></i>
+                سعر تجديد الدومين (ريال سعودي - SAR)
+              </label>
+              <input type="number" id="renewal_domain_price_sar" name="renewal_domain_price_sar" class="form-control" step="0.01" min="0" value="<?= e($settings['renewal_domain_price_sar'] ?? '86') ?>" style="font-weight:700;">
+              <span class="form-hint">يُستخدم تلقائياً في رسائل التجديد وحساب التجديدات للعملاء بالريال السعودي.</span>
+            </div>
+          </div>
+
           <div style="background: rgba(245,158,11,.08); border-right: 3px solid #f59e0b; border-radius: 8px; padding: 10px 14px; font-size: 12px; color: #92400e; margin-top: 10px;">
             <i class="fas fa-lightbulb" style="margin-left: 6px;"></i>
-            <strong>قاعدة الاستثناء الذكية:</strong> عند اعتماد إشعار الـ 60 يوم لأي عميل، يتخطى النظام تلقائياً إشعارات (45، 30، 15) ولن يظهر العميل مجدداً إلا عند وصوله إلى مرحلة الـ 7 أيام في حال لم يجدد.
+            <strong>آلية الاعتماد الذكية:</strong> تتطلب الرسالة المراجعة والاعتماد مرة واحدة فقط عند مرحلة <strong>30 يوماً</strong>، وبمجرد اعتمادها تُرسل المتابعات تلقائياً عند <strong>15 يوماً</strong> ثم <strong>يومياً من 7 أيام وحتى يوم الانتهاء نفسه</strong>.
           </div>
         </div>
       </div>
